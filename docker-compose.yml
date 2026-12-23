@@ -1,0 +1,154 @@
+# =============================================================================
+# Pipeline financeiro (criptoativos) — Apache Airflow 2.9.3 (LocalExecutor)
+#
+#   postgres-meta       : metadados do Airflow
+#   postgres-analitico  : banco "financeiro" (bronze, silver, gold, alertas)
+#   airflow-init        : roda uma vez: migra o banco, cria usuário e Connection
+#   airflow-scheduler   : agenda e executa as tasks
+#   airflow-webserver   : UI -> http://localhost:8080 (admin / admin)
+#
+#   docker compose up -d        # sobe tudo
+#   docker compose down -v      # derruba e apaga os dados (recomeça do zero)
+# =============================================================================
+
+x-airflow-common: &airflow-common
+  image: apache/airflow:2.9.3-python3.11
+  environment: &airflow-common-env
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres-meta/airflow
+    AIRFLOW__CORE__FERNET_KEY: "46BKJoQYlPPOexq0OhDZnIlNepKFf87WFwLt0nfd7cA="
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "false"
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    AIRFLOW__CORE__DEFAULT_TIMEZONE: "America/Sao_Paulo"
+    AIRFLOW__CORE__PARALLELISM: "8"
+    AIRFLOW__WEBSERVER__DEFAULT_UI_TIMEZONE: "America/Sao_Paulo"
+    AIRFLOW__WEBSERVER__SECRET_KEY: "financeiro-secret-key-dev"
+    AIRFLOW__WEBSERVER__WORKERS: "2"
+    AIRFLOW__SCHEDULER__PARSING_PROCESSES: "1"
+    # --- parâmetros do pipeline (todos têm padrão; veja o README) ---
+    ATIVOS: ${ATIVOS:-BTCUSDT,ETHUSDT,BNBUSDT,SOLUSDT,XRPUSDT}
+    DIAS_BACKFILL: ${DIAS_BACKFILL:-400}
+    RSI_ALTO: ${RSI_ALTO:-70}
+    RSI_BAIXO: ${RSI_BAIXO:-30}
+    VARIACAO_ALERTA_PCT: ${VARIACAO_ALERTA_PCT:-8}
+    ALERTA_JANELA_DIAS: ${ALERTA_JANELA_DIAS:-3}
+    BINANCE_HOSTS: ${BINANCE_HOSTS:-}              # vazio = padrão; use só para simular queda da API
+    ALERT_WEBHOOK_URL: ${ALERT_WEBHOOK_URL:-}     # opcional (Slack/Discord); fica no .env, nunca no Git
+  volumes:
+    - ./dags:/opt/airflow/dags
+    - ./logs:/opt/airflow/logs
+    - ./plugins:/opt/airflow/plugins
+  networks:
+    - fin-net
+
+services:
+  postgres-meta:
+    image: postgres:16
+    container_name: fin-meta-db
+    environment:
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: airflow
+      POSTGRES_DB: airflow
+    volumes:
+      - postgres-meta-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "airflow"]
+      interval: 10s
+      retries: 5
+      start_period: 5s
+    networks:
+      - fin-net
+
+  postgres-analitico:
+    image: postgres:16
+    container_name: fin-analitico-db
+    environment:
+      POSTGRES_USER: financeiro
+      POSTGRES_PASSWORD: financeiro123
+      POSTGRES_DB: financeiro
+    volumes:
+      - postgres-analitico-data:/var/lib/postgresql/data
+      - ./sql/init.sql:/docker-entrypoint-initdb.d/init.sql
+    ports:
+      - "5433:5432"     # inspeção externa (DBeaver etc.)
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "financeiro"]
+      interval: 10s
+      retries: 5
+      start_period: 5s
+    networks:
+      - fin-net
+
+  airflow-init:
+    <<: *airflow-common
+    container_name: fin-airflow-init
+    entrypoint: /bin/bash
+    command:
+      - -c
+      - |
+        airflow db migrate
+        airflow users create \
+          --username admin \
+          --firstname Admin \
+          --lastname Financeiro \
+          --role Admin \
+          --email admin@financeiro.local \
+          --password admin || true
+        airflow connections delete postgres_financeiro || true
+        airflow connections add postgres_financeiro \
+          --conn-type postgres \
+          --conn-host postgres-analitico \
+          --conn-login financeiro \
+          --conn-password financeiro123 \
+          --conn-schema financeiro \
+          --conn-port 5432
+        echo "=== Airflow inicializado. Acesse http://localhost:8080 ==="
+    depends_on:
+      postgres-meta:
+        condition: service_healthy
+      postgres-analitico:
+        condition: service_healthy
+
+  airflow-scheduler:
+    <<: *airflow-common
+    container_name: fin-scheduler
+    command: scheduler
+    depends_on:
+      postgres-meta:
+        condition: service_healthy
+      airflow-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "airflow jobs check --job-type SchedulerJob --local"]
+      interval: 60s
+      timeout: 60s
+      retries: 5
+      start_period: 120s
+    restart: unless-stopped
+
+  airflow-webserver:
+    <<: *airflow-common
+    container_name: fin-webserver
+    command: webserver
+    ports:
+      - "8080:8080"
+    depends_on:
+      postgres-meta:
+        condition: service_healthy
+      airflow-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+    restart: unless-stopped
+
+volumes:
+  postgres-meta-data:
+  postgres-analitico-data:
+
+networks:
+  fin-net:
+    driver: bridge

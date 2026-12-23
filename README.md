@@ -5,9 +5,6 @@ criptoativos da Binance, organiza os dados em camadas **bronze → silver → go
 técnicos (médias móveis, RSI, Bandas de Bollinger) e dispara **alertas** quando as condições configuradas
 são atingidas. Tudo roda em Docker: `docker compose up -d`.
 
-> **Vídeo de apresentação (pitch):** `[COLE AQUI O LINK DO VÍDEO]`
-> **Acesso ao vídeo:** `[ex.: YouTube "não listado" — qualquer pessoa com o link assiste, sem login]`
-
 ---
 
 ## 1. Problema e contexto
